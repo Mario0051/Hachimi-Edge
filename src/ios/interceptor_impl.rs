@@ -12,9 +12,8 @@ enum HookBackend {
 }
 
 static BACKEND: OnceCell<HookBackend> = OnceCell::new();
-static AOT_TEXT_BASE: AtomicUsize = AtomicUsize::new(0);
-static AOT_DATA_BASE: AtomicUsize = AtomicUsize::new(0);
-static AOT_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static AOT_TEXT_CAVES: OnceCell<Vec<(usize, usize)>> = OnceCell::new();
+static AOT_DATA_CAVES: OnceCell<Vec<(usize, usize)>> = OnceCell::new();
 static AOT_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_aot_available() -> bool {
@@ -148,117 +147,215 @@ fn backend() -> &'static HookBackend {
     })
 }
 
+fn is_in_caves(addr: usize, len: usize, caves: &[(usize, usize)]) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    caves.iter().any(|&(start, stop)| addr >= start && end <= stop)
+}
+
+#[inline]
+unsafe fn decode_aot_dispatcher(disp_addr: usize) -> Option<usize> {
+    let w0 = *(disp_addr as *const u32);
+    let w1 = *((disp_addr + 4) as *const u32);
+    let w2 = *((disp_addr + 8) as *const u32);
+    let w3 = *((disp_addr + 12) as *const u32);
+
+    let is_adrp_x16 = (w0 & 0x9F00_001F) == 0x9000_0010;
+    let is_add_x16 = (w1 & 0xFFC0_03FF) == 0x9100_0210;
+    let is_ldr_x16 = w2 == 0xF940_0210;
+    let is_br_x16 = w3 == 0xD61F_0200;
+    if !is_adrp_x16 || !is_add_x16 || !is_ldr_x16 || !is_br_x16 {
+        return None;
+    }
+
+    let immlo = ((w0 >> 29) & 0x3) as i64;
+    let immhi = ((w0 >> 5) & 0x7_FFFF) as i64;
+    let mut imm = (immhi << 2) | immlo;
+    if (imm & 0x10_0000) != 0 {
+        imm -= 0x20_0000;
+    }
+    let page = ((disp_addr as i64) & !0xFFF).wrapping_add(imm << 12);
+    let off12 = ((w1 >> 10) & 0xFFF) as i64;
+    Some(page.wrapping_add(off12) as usize)
+}
+
 pub unsafe fn init_aot_table(base_addr: usize) {
+    if AOT_AVAILABLE.load(Ordering::Acquire) {
+        return;
+    }
+
     let header = base_addr as *const u8;
     let magic = u32::from_le_bytes(*(header as *const [u8; 4]));
-    if magic != 0xfeedfacf && magic != 0xfeedface {
+    if magic != 0xfeedfacf {
         return;
     }
 
     let ncmds = u32::from_le_bytes(*(header.add(16) as *const [u8; 4]));
     let sizeofcmds = u32::from_le_bytes(*(header.add(20) as *const [u8; 4])) as usize;
+    let header_end_off = 32usize + sizeofcmds;
 
-    let mut text_cave_va = 0usize;
-    let mut text_cap = 0usize;
-    let mut data_cave_va = 0usize;
-    let mut data_cap = 0usize;
+    let mut text_vmaddr = 0usize;
+    let mut text_vmsize = 0usize;
+    let mut text_filesize = 0usize;
+    let mut text_sections: Vec<(usize, usize)> = Vec::new();
+    let mut found_text = false;
+
+    let mut data_vmaddr = 0usize;
+    let mut data_vmsize = 0usize;
+    let mut data_sections: Vec<(usize, usize)> = Vec::new();
+    let mut found_data = false;
 
     let mut offset = 32usize;
-    let max_offset = 32 + sizeofcmds;
-
     for _ in 0..ncmds {
-        if offset + 8 > max_offset { break; }
+        if offset + 8 > header_end_off { break; }
         let cmd = u32::from_le_bytes(*(header.add(offset) as *const [u8; 4]));
         let cmdsize = u32::from_le_bytes(*(header.add(offset + 4) as *const [u8; 4])) as usize;
-        if cmdsize == 0 { break; }
+        if cmdsize < 8 || offset + cmdsize > header_end_off { break; }
 
-        if cmd == 0x19 {
+        if cmd == 0x19 && cmdsize >= 72 {
             let segname = std::slice::from_raw_parts(header.add(offset + 8), 16);
             let vmaddr = u64::from_le_bytes(*(header.add(offset + 24) as *const [u8; 8])) as usize;
             let vmsize = u64::from_le_bytes(*(header.add(offset + 32) as *const [u8; 8])) as usize;
-            let nsects = u32::from_le_bytes(*(header.add(offset + 64) as *const [u8; 4]));
-
-            let mut last_end = 0usize;
-            let mut sec_off = offset + 72;
-            for _ in 0..nsects {
-                let s_addr = u64::from_le_bytes(*(header.add(sec_off + 32) as *const [u8; 8])) as usize;
-                let s_size = u64::from_le_bytes(*(header.add(sec_off + 40) as *const [u8; 8])) as usize;
-                if s_addr + s_size > last_end {
-                    last_end = s_addr + s_size;
-                }
-                sec_off += 80;
+            let filesize = u64::from_le_bytes(*(header.add(offset + 48) as *const [u8; 8])) as usize;
+            let nsects = u32::from_le_bytes(*(header.add(offset + 64) as *const [u8; 4])) as usize;
+            if 72 + nsects.saturating_mul(80) > cmdsize {
+                offset += cmdsize;
+                continue;
             }
 
-            let cave_va = (last_end + 15) & !15;
-            let seg_end = vmaddr + vmsize;
-            let cave_size = seg_end.saturating_sub(cave_va);
-
-            if segname.starts_with(b"__TEXT\0") {
-                text_cave_va = cave_va;
-                text_cap = cave_size / 32;
-            } else if segname.starts_with(b"__DATA\0") {
-                data_cave_va = cave_va;
-                data_cap = cave_size / 16;
+            let is_text = segname.starts_with(b"__TEXT\0");
+            let is_data = segname.starts_with(b"__DATA\0");
+            if is_text || is_data {
+                let mut secs = Vec::with_capacity(nsects);
+                let mut sec_off = offset + 72;
+                for _ in 0..nsects {
+                    let s_addr = u64::from_le_bytes(*(header.add(sec_off + 32) as *const [u8; 8])) as usize;
+                    let s_size = u64::from_le_bytes(*(header.add(sec_off + 40) as *const [u8; 8])) as usize;
+                    if s_size > 0 {
+                        secs.push((s_addr, s_size));
+                    }
+                    sec_off += 80;
+                }
+                if is_text {
+                    found_text = true;
+                    text_vmaddr = vmaddr;
+                    text_vmsize = vmsize;
+                    text_filesize = filesize;
+                    text_sections = secs;
+                } else {
+                    found_data = true;
+                    data_vmaddr = vmaddr;
+                    data_vmsize = vmsize;
+                    data_sections = secs;
+                }
             }
         }
         offset += cmdsize;
     }
 
-    let hook_count = text_cap.min(data_cap);
-    if hook_count == 0 || text_cave_va == 0 || data_cave_va == 0 {
+    if !found_text || !found_data {
         return;
     }
 
-    let text_base = base_addr + text_cave_va;
-    let data_base = base_addr + data_cave_va;
+    let slide = base_addr.wrapping_sub(text_vmaddr);
 
-    let insn1 = *(text_base as *const u32);
-    let insn2 = *((text_base + 4) as *const u32);
-    let is_adrp_x16 = (insn1 & 0x9F00001F) == 0x90000010;
-    let is_add_x16 = (insn2 & 0xFFC003FF) == 0x91000210;
+    text_sections.sort_unstable_by_key(|&(addr, _)| addr);
+    let header_end_va = text_vmaddr.saturating_add(header_end_off);
+    let text_mapped_end_va = text_vmaddr.saturating_add(text_filesize.min(text_vmsize));
 
-    if !is_adrp_x16 || !is_add_x16 {
-        debug!("iOS: __TEXT cave at {:#x} does not contain AOT dispatcher stubs; AOT disabled.", text_base);
+    let mut text_caves: Vec<(usize, usize)> = Vec::new();
+    let mut cursor = header_end_va;
+    for &(s_addr, s_size) in &text_sections {
+        if s_addr > cursor {
+            let gap_start = (cursor + 3) & !3;
+            let gap_end = s_addr.min(text_mapped_end_va) & !3;
+            if gap_end >= gap_start.saturating_add(24) {
+                text_caves.push((slide.wrapping_add(gap_start), slide.wrapping_add(gap_end)));
+            }
+        }
+        cursor = cursor.max(s_addr.saturating_add(s_size));
+    }
+
+    let text_last_end = text_sections
+        .iter()
+        .map(|&(a, s)| a.saturating_add(s))
+        .max()
+        .unwrap_or(text_vmaddr);
+    let text_tail_start = ((text_last_end + 15) & !15).max(header_end_va);
+    if text_mapped_end_va >= text_tail_start.saturating_add(24) {
+        text_caves.push((
+            slide.wrapping_add(text_tail_start),
+            slide.wrapping_add(text_mapped_end_va),
+        ));
+    }
+
+    data_sections.sort_unstable_by_key(|&(addr, _)| addr);
+    let mut data_caves: Vec<(usize, usize)> = Vec::new();
+    let data_last_end = data_sections
+        .iter()
+        .map(|&(a, s)| a.saturating_add(s))
+        .max()
+        .unwrap_or(data_vmaddr);
+    let data_tail_start = (data_last_end + 15) & !15;
+    let data_seg_end = data_vmaddr.saturating_add(data_vmsize);
+    if data_seg_end >= data_tail_start.saturating_add(16) {
+        data_caves.push((
+            slide.wrapping_add(data_tail_start),
+            slide.wrapping_add(data_seg_end),
+        ));
+    }
+
+    let mut data_cursor = data_vmaddr;
+    for &(s_addr, s_size) in &data_sections {
+        let gap_start = (data_cursor + 15) & !15;
+        let gap_end = s_addr & !15;
+        if gap_end >= gap_start.saturating_add(16) {
+            data_caves.push((slide.wrapping_add(gap_start), slide.wrapping_add(gap_end)));
+        }
+        data_cursor = data_cursor.max(s_addr.saturating_add(s_size));
+    }
+
+    if text_caves.is_empty() || data_caves.is_empty() {
+        return;
+    }
+
+    let mut hook_count = 0usize;
+    for &(cave_start, cave_end) in &text_caves {
+        let mut p = (cave_start + 3) & !3;
+        while p + 24 <= cave_end {
+            if let Some(data_addr) = decode_aot_dispatcher(p) {
+                if (data_addr & 7) == 0 && is_in_caves(data_addr, 16, &data_caves) {
+                    let tramp_addr = p + 16;
+                    let slot = data_addr as *mut usize;
+
+                    *slot = tramp_addr;
+                    *(slot.add(1)) = tramp_addr;
+
+                    hook_count += 1;
+                    p += 24;
+                    continue;
+                }
+            }
+            p += 4;
+        }
+    }
+
+    if hook_count == 0 {
+        debug!("iOS: no AOT dispatcher stubs found in __TEXT caves; AOT disabled.");
         return;
     }
 
     info!(
-        "iOS AOT Table: __TEXT cave={:#x}, __DATA cave={:#x}, capacity={} hooks",
-        text_base, data_base, hook_count
+        "iOS AOT Table: initialized {} hooks across {} __TEXT cave(s) and {} __DATA cave(s)",
+        hook_count,
+        text_caves.len(),
+        data_caves.len()
     );
 
-    for i in 0..hook_count {
-        let disp_addr = text_base + (i * 32);
-        let tramp_addr = disp_addr + 16;
-        let slot = (data_base + (i * 16)) as *mut usize;
-
-        *slot = tramp_addr;
-        *(slot.add(1)) = tramp_addr;
-    }
-
-    AOT_TEXT_BASE.store(text_base, Ordering::Release);
-    AOT_DATA_BASE.store(data_base, Ordering::Release);
-    AOT_HOOK_COUNT.store(hook_count, Ordering::Release);
+    let _ = AOT_TEXT_CAVES.set(text_caves);
+    let _ = AOT_DATA_CAVES.set(data_caves);
     AOT_AVAILABLE.store(true, Ordering::Release);
-}
-
-unsafe fn slot_for_disp(disp_addr: usize, text_base: usize, data_base: usize, hook_count: usize) -> Option<(*mut usize, *const usize)> {
-    if text_base == 0 || disp_addr < text_base || disp_addr >= text_base + hook_count * 32 {
-        return None;
-    }
-    let idx = (disp_addr - text_base) / 32;
-    let slot_disp = text_base + idx * 32;
-
-    let disp_insn1 = *(slot_disp as *const u32);
-    let disp_insn2 = *((slot_disp + 4) as *const u32);
-    let is_adrp_x16 = (disp_insn1 & 0x9F00001F) == 0x90000010;
-    let is_add_x16 = (disp_insn2 & 0xFFC003FF) == 0x91000210;
-    if !is_adrp_x16 || !is_add_x16 {
-        return None;
-    }
-
-    let slot_addr = data_base + idx * 16;
-    Some((slot_addr as *mut usize, (slot_addr + 8) as *const usize))
 }
 
 unsafe fn resolve_aot_slot(orig_addr: usize) -> Option<(*mut usize, *const usize)> {
@@ -266,35 +363,28 @@ unsafe fn resolve_aot_slot(orig_addr: usize) -> Option<(*mut usize, *const usize
         return None;
     }
 
-    let text_base = AOT_TEXT_BASE.load(Ordering::Acquire);
-    let data_base = AOT_DATA_BASE.load(Ordering::Acquire);
-    let hook_count = AOT_HOOK_COUNT.load(Ordering::Acquire);
-    if text_base == 0 || data_base == 0 || hook_count == 0 {
-        return None;
-    }
+    let text_caves = AOT_TEXT_CAVES.get()?;
+    let data_caves = AOT_DATA_CAVES.get()?;
 
-    let insn1 = *(orig_addr as *const u32);
-    if (insn1 & 0xFC000000) == 0x14000000 {
-        let mut offset = (insn1 & 0x03FFFFFF) as i32;
-        if (offset & 0x02000000) != 0 {
-            offset |= -0x04000000;
+    let mut cursor = orig_addr;
+    for _ in 0..3 {
+        if is_in_caves(cursor, 24, text_caves) {
+            if let Some(data_addr) = decode_aot_dispatcher(cursor) {
+                if (data_addr & 7) == 0 && is_in_caves(data_addr, 16, data_caves) {
+                    return Some((data_addr as *mut usize, (data_addr + 8) as *const usize));
+                }
+            }
         }
-        let disp_addr = (orig_addr as i64 + (offset as i64 * 4)) as usize;
-        if let Some(slot) = slot_for_disp(disp_addr, text_base, data_base, hook_count) {
-            return Some(slot);
-        }
-    }
 
-    if let Some(slot) = slot_for_disp(orig_addr, text_base, data_base, hook_count) {
-        return Some(slot);
-    }
-
-    for i in 0..hook_count {
-        let slot_addr = data_base + i * 16;
-        let hook_ptr = slot_addr as *mut usize;
-        let tramp_ptr = (slot_addr + 8) as *const usize;
-        if *hook_ptr == orig_addr && *hook_ptr != *tramp_ptr {
-            return Some((hook_ptr, tramp_ptr));
+        let insn = *(cursor as *const u32);
+        if (insn & 0xFC00_0000) == 0x1400_0000 {
+            let mut offset = (insn & 0x03FF_FFFF) as i32;
+            if (offset & 0x0200_0000) != 0 {
+                offset |= -0x0400_0000;
+            }
+            cursor = (cursor as i64 + (offset as i64 * 4)) as usize;
+        } else {
+            break;
         }
     }
 
